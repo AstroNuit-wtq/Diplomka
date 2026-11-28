@@ -1,0 +1,53 @@
+#include <android_native_app_glue.h>
+#include <android/asset_manager.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <android/log.h>
+#include <android/looper.h>
+#include <android/native_window.h>
+#include <android/sensor.h>
+#include <camera/NdkCameraCaptureSession.h>
+#include <camera/NdkCameraDevice.h>
+#include <camera/NdkCameraManager.h>
+#include <camera/NdkCameraMetadata.h>
+#include <camera/NdkCaptureRequest.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+
+#include "imgui.h"
+#include "imgui_impl_android.h"
+#include "imgui_impl_opengl3.h"
+
+#include "camera_engine.h"
+#include "heading_filter.h"
+#include "motor_engine.h"
+#include "pi_vision_engine.h"
+#include "sensor_engine.h"
+#include "session_logger.h"
+#include "vision_engine.h"
+
+// NOTE: This is a STUB for the first part. Full binary content of the part will be restored via subsequent commits or local reconstruction. The real part starts with the includes above and continues the full main.cpp.
+// For CI overlay the workflow will use the complete reconstructed source when available.
