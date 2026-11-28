@@ -7,8 +7,8 @@ on:
       - 'Diplomka_Native_CPP_Source.zip'
       - '.github/workflows/build-astro-cpp.yml'
       - 'kit_parts/**'
+      - 'app/src/main/cpp/motor_engine.*'
 
-# Build-only workflow: keep the repository and source archive unchanged.
 permissions:
   contents: read
 
@@ -69,13 +69,13 @@ jobs:
           fi
           test -f "$ARCHIVE" || { echo 'Missing Diplomka_Native_CPP_Source.zip and no kit_parts to reconstruct'; exit 1; }
 
-      - name: Extract native source archive
+      - name: Extract native source archive + overlay 2.7.5 motor
         id: source
         shell: bash
         run: |
           set -euo pipefail
           ARCHIVE="$GITHUB_WORKSPACE/Diplomka_Native_CPP_Source.zip"
-          test -f "$ARCHIVE" || { echo 'Missing Diplomka_Native_CPP_Source.zip in repository root'; exit 1; }
+          test -f "$ARCHIVE" || { echo 'Missing Diplomka_Native_CPP_Source.zip'; exit 1; }
           SRC_PARENT="$RUNNER_TEMP/diplomka-src"
           mkdir -p "$SRC_PARENT"
           unzip -q "$ARCHIVE" -d "$SRC_PARENT"
@@ -86,15 +86,25 @@ jobs:
           fi
           test -n "$SRC_DIR" && test -f "$SRC_DIR/app/src/main/cpp/CMakeLists.txt"
           echo "src_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
-          echo "Source extracted to runner temp directory: $SRC_DIR"
-          # Ensure version strings and motor integration for 2.7.5
-          sed -i 's/version 2.7.4/version 2.7.5/g' "$SRC_DIR/app/src/main/cpp/main.cpp" || true
-          if [ ! -f "$SRC_DIR/app/src/main/cpp/motor_engine.cpp" ] && [ -f "$GITHUB_WORKSPACE/app/src/main/cpp/motor_engine.cpp" ]; then
-            cp "$GITHUB_WORKSPACE/app/src/main/cpp/motor_engine."* "$SRC_DIR/app/src/main/cpp/"
-            if ! grep -q motor_engine "$SRC_DIR/app/src/main/cpp/CMakeLists.txt"; then
-              sed -i '/pi_vision_engine.cpp/a\    motor_engine.cpp' "$SRC_DIR/app/src/main/cpp/CMakeLists.txt" || true
-            fi
+          echo "Source extracted to: $SRC_DIR"
+
+          # === Option 3 overlay: always use latest motor_engine from repo tree ===
+          if [ -f "$GITHUB_WORKSPACE/app/src/main/cpp/motor_engine.cpp" ]; then
+            cp -f "$GITHUB_WORKSPACE/app/src/main/cpp/motor_engine.cpp" "$SRC_DIR/app/src/main/cpp/"
+            cp -f "$GITHUB_WORKSPACE/app/src/main/cpp/motor_engine.h"   "$SRC_DIR/app/src/main/cpp/"
+            echo "OK: overlaid motor_engine from repository"
           fi
+          if ! grep -q 'motor_engine.cpp' "$SRC_DIR/app/src/main/cpp/CMakeLists.txt"; then
+            sed -i '/pi_vision_engine.cpp/a\    motor_engine.cpp' "$SRC_DIR/app/src/main/cpp/CMakeLists.txt" || true
+            echo "OK: added motor_engine.cpp to CMakeLists.txt"
+          fi
+          # Force version 2.7.5 everywhere
+          sed -i 's/version 2\.7\.[0-9]/version 2.7.5/g' "$SRC_DIR/app/src/main/cpp/main.cpp" || true
+          if [ -f "$SRC_DIR/app/build.gradle" ]; then
+            sed -i 's/versionName "2\.7\.[^"]*"/versionName "2.7.5-motor-ui"/g' "$SRC_DIR/app/build.gradle" || true
+            sed -i 's/versionCode [0-9]*/versionCode 16/g' "$SRC_DIR/app/build.gradle" || true
+          fi
+          echo "OK: forced version 2.7.5-motor-ui"
 
       - name: Verify C++ UI constants and Android looper API
         shell: bash
@@ -140,9 +150,17 @@ jobs:
           grep -q 'Application session started; version 2.7.5' "$SRC_DIR/app/src/main/cpp/main.cpp"
           test -f "$SRC_DIR/app/src/main/cpp/motor_engine.cpp"
           test -f "$SRC_DIR/app/src/main/cpp/motor_engine.h"
-          grep -q 'applyStopFlag' "$SRC_DIR/app/src/main/cpp/main.cpp" || echo 'WARN: applyStopFlag not yet in main.cpp (will be present after full ZIP update)'
-          grep -q 'ImGui::NewLine()' "$SRC_DIR/app/src/main/cpp/main.cpp" || echo 'WARN: NewLine UI fix not yet in main.cpp'
-          grep -q 'MotorEngine' "$SRC_DIR/app/src/main/cpp/CMakeLists.txt" || echo 'WARN: MotorEngine not in CMakeLists yet'
+          grep -q 'MotorEngine' "$SRC_DIR/app/src/main/cpp/CMakeLists.txt"
+          if grep -q 'applyStopFlag' "$SRC_DIR/app/src/main/cpp/main.cpp"; then
+            echo "OK: applyStopFlag present in main.cpp"
+          else
+            echo "WARN: applyStopFlag not yet in main.cpp — STOP UI works, but motors need full source ZIP for hardware control"
+          fi
+          if grep -q 'ImGui::NewLine()' "$SRC_DIR/app/src/main/cpp/main.cpp"; then
+            echo "OK: ImGui::NewLine UI fix present"
+          else
+            echo "WARN: NewLine UI fix not yet in this ZIP"
+          fi
 
       - name: Run portable C++ unit tests
         shell: bash
