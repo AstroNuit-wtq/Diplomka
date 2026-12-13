@@ -1,0 +1,308 @@
+name: Build Berdsk Transport APK v2.2.5 and clean repository
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+# The cleanup job commits source-file deletions back to the triggering branch.
+permissions:
+  contents: read
+
+# Do not cancel a running build: its cleanup job must get a chance to run.
+concurrency:
+  group: berdsk-android-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify, test and build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
+
+      - name: Install Android 16 SDK packages
+        run: |
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Locate and verify Android project
+        id: project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Accept a project at repository root, in a nested directory, or
+          # inside a source ZIP committed to the repository.
+          manifest="$(find "$GITHUB_WORKSPACE" \
+            -type f -path '*/app/src/main/AndroidManifest.xml' \
+            -not -path '*/.git/*' -print -quit || true)"
+
+          if [[ -z "$manifest" ]]; then
+            while IFS= read -r -d '' archive; do
+              extract_dir="$RUNNER_TEMP/source-$(basename "${archive%.zip}")"
+              mkdir -p "$extract_dir"
+              if unzip -q "$archive" -d "$extract_dir"; then
+                manifest="$(find "$extract_dir" \
+                  -type f -path '*/app/src/main/AndroidManifest.xml' \
+                  -print -quit || true)"
+                if [[ -n "$manifest" ]]; then
+                  echo "Found Android project inside: $archive"
+                  break
+                fi
+              fi
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' -print0)
+          fi
+
+          if [[ -z "$manifest" ]]; then
+            echo "::error::Android project not found. Expected app/src/main/AndroidManifest.xml."
+            echo "Repository files (first 200):"
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f \
+              -not -path '*/.git/*' -print | sort | head -200
+            exit 1
+          fi
+
+          manifest="$(realpath "$manifest")"
+          project_root="${manifest%/app/src/main/AndroidManifest.xml}"
+          echo "Detected project root: $project_root"
+
+          required_files=(
+            "settings.gradle.kts"
+            "build.gradle.kts"
+            "app/build.gradle.kts"
+            "app/src/main/java/ru/berdsk/transport/MainActivity.kt"
+            "app/src/main/java/ru/berdsk/transport/RouteCatalog.kt"
+            "app/src/main/java/ru/berdsk/transport/ScheduleData.kt"
+            "app/src/main/java/ru/berdsk/transport/Theme.kt"
+            "app/src/main/java/ru/berdsk/transport/UpdateChecker.kt"
+            "app/src/main/res/values/styles.xml"
+            "app/src/main/res/drawable-nodpi/splash_bus_icon.png"
+            "app/src/main/res/mipmap-mdpi/ic_launcher.png"
+            "app/src/main/AndroidManifest.xml"
+            "app/src/test/java/ru/berdsk/transport/RouteTimetableTest.kt"
+          )
+
+          missing=0
+          for file in "${required_files[@]}"; do
+            if [[ ! -s "$project_root/$file" ]]; then
+              echo "::error file=$file::Required project file is missing or empty: $file"
+              missing=1
+            else
+              echo "Verified: $file"
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+
+          echo "project_root=$project_root" >> "$GITHUB_OUTPUT"
+
+      - name: Configure stable release signing (optional)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "ANDROID_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+            echo "No release keystore configured; a debug APK will be built."
+            exit 0
+          fi
+
+          for value in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!value:-}" ]]; then
+              echo "Missing required secret: $value" >&2
+              exit 1
+            fi
+          done
+
+          keystore_path="$RUNNER_TEMP/berdsk-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          test -s "$keystore_path"
+          echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+          echo "::add-mask::$ANDROID_KEY_PASSWORD"
+          echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+
+      - name: Run unit tests and build APK
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.project_root }}
+        run: |
+          set -Eeuo pipefail
+          log_file="$RUNNER_TEMP/berdsk-build.log"
+          output_dir="$RUNNER_TEMP/berdsk-transport-output"
+          mkdir -p "$output_dir"
+
+          gradle -p "$PROJECT_ROOT" --no-daemon --stacktrace \
+            :app:testDebugUnitTest 2>&1 | tee "$log_file"
+
+          if [[ "${ANDROID_RELEASE_SIGNING:-false}" == "true" ]]; then
+            gradle -p "$PROJECT_ROOT" --no-daemon --stacktrace \
+              :app:assembleRelease 2>&1 | tee -a "$log_file"
+            apk="$PROJECT_ROOT/app/build/outputs/apk/release/app-release.apk"
+            output_name="Raspisanie-transporta-Berdsk-v2.2.5-release.apk"
+          else
+            gradle -p "$PROJECT_ROOT" --no-daemon --stacktrace \
+              :app:assembleDebug 2>&1 | tee -a "$log_file"
+            apk="$PROJECT_ROOT/app/build/outputs/apk/debug/app-debug.apk"
+            output_name="Raspisanie-transporta-Berdsk-v2.2.5-debug.apk"
+          fi
+
+          if [[ ! -s "$apk" ]]; then
+            echo "::error::APK was not created: $apk"
+            exit 1
+          fi
+
+          cp "$apk" "$output_dir/$output_name"
+          sha256sum "$output_dir/$output_name" | tee -a "$log_file"
+          echo "APK saved outside the repository checkout."
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Berdsk-Transport-APK-v2.2.5
+          path: ${{ runner.temp }}/berdsk-transport-output/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Berdsk-Transport-Build-Log
+          path: ${{ runner.temp }}/berdsk-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Remove temporary build files
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          rm -rf \
+            "$RUNNER_TEMP/berdsk-transport-output" \
+            "$RUNNER_TEMP/berdsk-release.jks" \
+            "$RUNNER_TEMP/berdsk-build.log"
+          find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'source-*' -exec rm -rf {} +
+          echo "Runner temporary files removed. Repository cleanup is handled by the next job."
+
+  cleanup_repository:
+    name: Delete project files from GitHub repository
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout triggering revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Delete project files and commit cleanup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$GITHUB_REF_TYPE" != "branch" ]]; then
+            echo "Cleanup skipped: repository source deletion is supported for branch runs only."
+            exit 0
+          fi
+
+          git fetch origin "$GITHUB_REF_NAME"
+          remote_sha="$(git rev-parse FETCH_HEAD)"
+          if [[ "$remote_sha" != "$GITHUB_SHA" ]]; then
+            echo "Cleanup skipped: branch advanced during the build; refusing to delete newer files."
+            exit 0
+          fi
+
+          # If the project is in a subfolder, remove that project folder.
+          # For a project at repository root, remove only known Android project
+          # paths and leave .github/workflows intact so future runs remain possible.
+          manifest="$(find . -type f -path '*/app/src/main/AndroidManifest.xml' \
+            -not -path './.git/*' -print -quit || true)"
+
+          if [[ -n "$manifest" ]]; then
+            project_root="${manifest%/app/src/main/AndroidManifest.xml}"
+            if [[ "$project_root" != "." && "$project_root" != "./" ]]; then
+              project_root="${project_root#./}"
+              git rm -r --ignore-unmatch -- "$project_root"
+            else
+              git rm -r --ignore-unmatch -- \
+                app gradle scripts \
+                build.gradle.kts settings.gradle.kts gradle.properties \
+                gradlew gradlew.bat \
+                README.md CHANGELOG.md REVIEW.md .gitignore local.properties
+            fi
+          else
+            echo "No extracted Android project tree found; checking for source archives and known project files."
+            git rm -r --ignore-unmatch -- \
+              app gradle scripts \
+              build.gradle.kts settings.gradle.kts gradle.properties \
+              gradlew gradlew.bat \
+              README.md CHANGELOG.md REVIEW.md .gitignore local.properties
+          fi
+
+          # Remove any committed ZIP that actually contains this Android project,
+          # regardless of the archive filename. Leave unrelated ZIP files alone.
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.zip|*.ZIP)
+                if unzip -Z1 "$path" 2>/dev/null | grep -Eq '(^|/)app/src/main/AndroidManifest.xml$'; then
+                  git rm --ignore-unmatch -- "$path"
+                fi
+                ;;
+              *.apk|*.aab)
+                git rm --ignore-unmatch -- "$path"
+                ;;
+            esac
+          done < <(git ls-files -z)
+
+          if git diff --cached --quiet; then
+            echo "No project files found to delete; repository was not changed."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "[skip ci] chore: remove project files after build"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          echo "Project source files were removed from the repository."
+          echo "The .github/workflows directory was preserved."
